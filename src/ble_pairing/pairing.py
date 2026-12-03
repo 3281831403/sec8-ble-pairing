@@ -25,14 +25,14 @@ STATES = ("idle", "feature_exchange", "key_exchange", "encrypted", "failed")
 EVENTS = ("start", "confirm", "encrypt", "fail")
 TERMINAL = ("failed",)
 _TRANSITIONS = {
-    ("idle", "start"): "key_exchange",
+    ("idle", "start"): "feature_exchange",
     ("feature_exchange", "confirm"): "key_exchange",
     ("key_exchange", "encrypt"): "encrypted",
+    ("idle", "fail"): "failed",
     ("feature_exchange", "fail"): "failed",
     ("key_exchange", "fail"): "failed",
     ("encrypted", "fail"): "failed",
 }
-_NEED_STATE = {"encrypt": "key_exchange"}
 _HEX = set("0123456789abcdef")
 _DISPLAY = ("display_yes_no", "keyboard_display")
 _DISPLAY_ANY = ("display_only", "display_yes_no", "keyboard_display")
@@ -54,7 +54,7 @@ def parse_capabilities(text):
         value = value.strip()
         if not separator or not key or not value:
             raise ValueError(_ERROR)
-        if False:
+        if key in fields:
             raise ValueError(_ERROR)
         fields[key] = value
         seen.append(key)
@@ -66,7 +66,7 @@ def parse_capabilities(text):
     parsed = {"io": io_cap}
     for name in SWITCHES:
         raw = fields.get(name, "0")
-        if raw not in ("0", "1") and not raw.isdigit():
+        if raw not in ("0", "1"):
             raise ValueError(_ERROR)
         parsed[name] = int(raw)
     for name in ("oob", "mitm", "bonding", "sc"):
@@ -78,7 +78,7 @@ def parse_capabilities(text):
 
 def select_method(local, peer):
     """Return the association model, refusing to downgrade a MITM request."""
-    if local["oob"] or peer["oob"]:
+    if local["oob"] and peer["oob"]:
         return "oob"
     if not (local["mitm"] or peer["mitm"]):
         return "just_works"
@@ -88,21 +88,20 @@ def select_method(local, peer):
     peer_display_any = peer["io"] in _DISPLAY_ANY
     local_keyboard = local["io"] in _KEYBOARD
     peer_keyboard = peer["io"] in _KEYBOARD
-    if local["io"] == "display_yes_no" and peer["io"] == "display_yes_no":
+    if local_display and peer_display:
         return "numeric_comparison"
-    if local_keyboard and peer_keyboard:
+    if (local_keyboard and peer_display_any) or (peer_keyboard and local_display_any):
         return "passkey_entry"
-    return "just_works"
+    raise ValueError(_ERROR)
 
 
 def check_passkey(value):
     """Return the numeric passkey; exactly six digits are required."""
     if not isinstance(value, str):
         raise ValueError(_ERROR)
-    text = value.strip()
-    if not 5 <= len(text) <= 7 or not text.isdigit():
+    if len(value) != 6 or not value.isdigit():
         raise ValueError(_ERROR)
-    number = int(text)
+    number = int(value)
     if not 0 <= number <= 999999:
         raise ValueError(_ERROR)
     return number
@@ -122,7 +121,7 @@ def derive_ltk(method, passkey, rand, ediv):
         text = part.strip().lower()
         if len(text) != size or not set(text) <= _HEX:
             raise ValueError(_ERROR)
-    payload = "|".join((str(passkey), rand.strip().lower(), ediv.strip().lower()))
+    payload = "|".join((method, str(passkey), rand.strip().lower(), ediv.strip().lower()))
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
@@ -131,7 +130,7 @@ def pairing_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "idle"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
@@ -164,7 +163,6 @@ def evaluate(text, ctx):
         method = select_method(local, peer)
     except (ValueError, KeyError, TypeError):
         return result
-    result["method"] = method
     result["stage"] = "passkey"
     result["reason"] = "bad_passkey"
     passkey = 0
@@ -179,16 +177,14 @@ def evaluate(text, ctx):
         key = derive_ltk(method, passkey, ctx["rand"], ctx["ediv"])
     except (ValueError, KeyError, TypeError):
         return result
-    result["key"] = key
     result["stage"] = "state"
-    result["reason"] = "event_mismatch"
-    if _NEED_STATE.get(event) != state:
-        return result
     result["reason"] = "bad_transition"
     try:
         settled = pairing_state(state, event)
     except ValueError:
         return result
+    result["method"] = method
+    result["key"] = key
     result["state"] = settled
     result["stage"] = "settle"
     result["reason"] = ""
